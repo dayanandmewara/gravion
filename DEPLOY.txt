@@ -1,0 +1,20 @@
+Gravion — Ready-to-Host PWA Web Bundle
+======================================
+
+Option 1: Instant Live Link in 10 Seconds (Netlify Drop — No Git Required)
+1. Unzip this folder (`gravion-pwa`).
+2. Go to https://app.netlify.com/drop
+3. Drag and drop the unzipped `gravion-pwa` folder onto the page.
+4. Open your live HTTPS link in Chrome or Microsoft Edge and click the
+   "Install Gravion" icon in the address bar to install it as a native Windows app!
+
+Option 2: Free GitHub Pages Hosting
+1. Create a public repository on GitHub (e.g., `gravion`).
+2. Upload the contents of `gravion-pwa` (`index.html`, `manifest.json`, `sw.js`, `icons/`)
+   directly into the root of your repository.
+3. Go to Settings -> Pages -> Branch: `main` / `/ (root)` -> Save.
+4. Your app goes live at `https://<your-username>.github.io/gravion/`.
+
+Option 3: Free Cloudflare Pages Hosting
+1. Go to https://pages.cloudflare.com/ -> Create a project -> Direct Upload.
+2. Upload the `gravion-pwa` folder for a fast `gravion.pages.dev` HTTPS URL.
