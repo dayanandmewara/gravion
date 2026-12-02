@@ -714,8 +714,8 @@
       <div class="p-4 space-y-3 text-xs">
         <div class="bg-slate-900/80 border border-emerald-500/30 rounded-lg p-3 flex items-center justify-between gap-3">
           <div>
-            <div class="text-slate-100 font-semibold">1. Multi-View Engineering PDF (.pdf)</div>
-            <div class="text-[11px] text-slate-400 mt-0.5">Captures 3D Iso, Top-Down M6 Grid &amp; Front views + full M6 hole coordinate &amp; BOM table. Opens in any PDF reader.</div>
+            <div class="text-slate-100 font-semibold">1. Lab Technical Draft &amp; Multi-View PDF (.pdf)</div>
+            <div class="text-[11px] text-slate-400 mt-0.5">Generates a print-ready 2D CAD Lab Blueprint (hole grid, optical symbols, beam paths, fork bolt holes &amp; dimensions), 2D Elevation &amp; Fiber Map, 3D views &amp; full Lab BOM.</div>
           </div>
           <button id="btn-do-export-pdf" class="shrink-0 px-3 py-1.5 rounded-md text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white transition-colors">
             Download PDF
@@ -997,6 +997,7 @@
       knifeStats: {},
       slitStats: {},
       beamPaths: [],
+      beamSegments: [],
       wzOpen: true,
       viewerMode: false,
       zones: [], // Editable/removable table markings: { id, label, col1, row1, col2, row2, color, visible }
@@ -3005,6 +3006,7 @@
       state.knifeStats = {};
       state.slitStats = {};
       state.beamPaths = [];
+      state.beamSegments = [];
       for (const c of state.components) {
         if (getOpticalRole(c) === 'detector') {
           state.detectorReadings[c.id] = { label: c.label, powerMW: 0, polDeg: 0, waistMM: 0, freqShiftMHz: 0, hits: 0 };
@@ -3215,6 +3217,15 @@
         const wEnd = beamRadiusFromQ(qEnd, ray.lambdaMM);
 
         addBeamSegmentMesh(ray.origin, endPoint, wStart, wEnd, resolveRayColorHex(ray), ray.powerMW, maxSourcePower);
+        state.beamSegments.push({
+          x0: ray.origin.x, y0: ray.origin.y, z0: ray.origin.z,
+          x1: endPoint.x, y1: endPoint.y, z1: endPoint.z,
+          color: resolveRayColorCSS(ray),
+          powerMW: ray.powerMW,
+          wavelengthNm: ray.wavelengthNm || 780,
+          freqShiftMHz: ray.freqShiftMHz || 0,
+          sourceLabel: ray.sourceLabel || 'Laser'
+        });
 
         const segRecord = {
           z0: ray.cumZ || 0,
@@ -5469,7 +5480,7 @@
         },
         components: state.components.map(c => {
           const hx = mmToNearestHole(c.x);
-          const hz = mmToNearestHole(c.z);
+          const hz = mmToNearestHoleZ(c.z);
           return {
             ...c,
             hole_col: colIdxToLabel(hx),
@@ -5672,121 +5683,1202 @@
       return dataUrl;
     }
 
-    // 1. Multi-View Engineering PDF (.pdf)
+    // 1. Lab Technical Draft (2D CAD Blueprint) & Multi-View Engineering PDF (.pdf)
+    function formatCompParamsShort(c) {
+      if (c.type === 'aom') return `${c.rfOn !== false ? 'RF ON' : 'RF OFF'} ${c.order === -1 ? '-' : '+'}${c.rfFreqMHz}MHz η=${Math.round((c.efficiency ?? 0.75) * 100)}%`;
+      if (c.type === 'eom') return `${c.rfOn !== false ? 'ON' : 'OFF'} ${c.modFreqMHz}MHz β=${c.modDepthRad}`;
+      if (c.type === 'lens') return `f=${c.focalLengthMM}mm`;
+      if (c.type === 'hwp') return `λ/2 φ=${c.fastAxisDeg}°`;
+      if (c.type === 'qwp') return `λ/4 φ=${c.fastAxisDeg}°`;
+      if (c.type === 'beam_expander') return `${c.magnification}x Tel.`;
+      if (c.type === 'slit') return `c=${c.slitCenterMM} w=${c.slitWidthMM}mm`;
+      if (c.type === 'knife_edge') return `off=${c.bladeOffsetMM}mm (${c.bladeSide})`;
+      if (c.type === 'iris') return `Ø=${c.apertureMM}mm`;
+      if (c.type === 'glass_plate') return `t=${c.thicknessMM}mm n=${c.nGlass}`;
+      if (c.type === 'npbs') return `R:T ${Math.round((c.splitRatio ?? 0.5) * 100)}:${Math.round((1 - (c.splitRatio ?? 0.5)) * 100)}`;
+      if (c.type === 'rb_cell') return `${c.tempC}°C ${c.isotope || 'Rb87'}`;
+      if (c.type === 'toptica_tapro' || c.type === 'toptica_dlpro') {
+        const outs = Object.entries(c.outputs || {}).filter(([, o]) => o.enabled).map(([k, o]) => `${k}:${o.powerMW}mW${o.mode === 'fiberdock' ? '(F)' : ''}`);
+        return `${c.wavelengthNm || 780}nm ${outs.join(' ')}`;
+      }
+      if (c.type === 'fiber_collimator') return `FC/APC w0=${c.waistMM || 1.2}mm`;
+      if (c.type === 'periscope_mirror') return `45° Periscope`;
+      if (c.type === 'custom_cad') return `${c.cadFileName || 'CAD'}`;
+      return '';
+    }
+
+    function getShortMountName(c) {
+      const m = {
+        toptica_tapro: 'TA pro Head',
+        toptica_dlpro: 'DL pro Head',
+        fiber_collimator: 'FC/APC Coll.',
+        mirror: c.mountStyle === 'polaris' ? 'Polaris-K1' : 'KM100 Mirror',
+        d_mirror: 'D-Mirror',
+        periscope_mirror: 'Ø2" Periscope',
+        hwp: 'RSP1 λ/2',
+        qwp: 'RSP1 λ/4',
+        pbs: 'PBS Cube',
+        npbs: 'NPBS 50:50',
+        glass_plate: 'Glass Plate',
+        lens: 'LMR1 Lens',
+        aom: 'TeO₂ AOM',
+        eom: 'Res. EOM',
+        beam_expander: 'Beam Exp.',
+        rb_cell: 'Rb-87 Cell',
+        slit: 'VA100 Slit',
+        knife_edge: 'Knife-Edge',
+        iris: 'ID25 Iris',
+        beam_dump: 'BT610 Dump',
+        detector: 'Photodiode',
+        custom_cad: 'Custom CAD'
+      };
+      return m[c.type] || c.type;
+    }
+
+    function drawEngineeringSheetFrame(ctx, W, H, sheetTitle, sheetNum, totalSheets, stamp) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, W, H);
+
+      // Outer and inner ISO-style engineering drawing border
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(36, 36, W - 72, H - 72);
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(52, 52, W - 104, H - 104);
+
+      // Zone reference ticks along outer border (1-6 horizontal, A-D vertical)
+      ctx.fillStyle = '#475569';
+      ctx.font = 'bold 18px system-ui, -apple-system, Segoe UI, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let i = 0; i < 6; i++) {
+        const xMid = 52 + ((W - 104) * (i + 0.5)) / 6;
+        ctx.fillText(String(i + 1), xMid, 44);
+        ctx.fillText(String(i + 1), xMid, H - 44);
+        if (i > 0) {
+          const xTick = 52 + ((W - 104) * i) / 6;
+          ctx.beginPath();
+          ctx.moveTo(xTick, 36); ctx.lineTo(xTick, 52);
+          ctx.moveTo(xTick, H - 52); ctx.lineTo(xTick, H - 36);
+          ctx.stroke();
+        }
+      }
+      const vLabels = ['A', 'B', 'C', 'D'];
+      for (let j = 0; j < 4; j++) {
+        const yMid = 52 + ((H - 104) * (j + 0.5)) / 4;
+        ctx.fillText(vLabels[j], 44, yMid);
+        ctx.fillText(vLabels[j], W - 44, yMid);
+        if (j > 0) {
+          const yTick = 52 + ((H - 104) * j) / 4;
+          ctx.beginPath();
+          ctx.moveTo(36, yTick); ctx.lineTo(52, yTick);
+          ctx.moveTo(W - 52, yTick); ctx.lineTo(W - 36, yTick);
+          ctx.stroke();
+        }
+      }
+
+      // Top header bar inside border
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(52, 52, W - 104, 58);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 26px system-ui, -apple-system, Segoe UI, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(sheetTitle, 74, 82);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '600 18px system-ui, -apple-system, Segoe UI, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText(`GRAVION LAB TECHNICAL DRAFT  |  ${stamp}  |  SHEET ${sheetNum} OF ${totalSheets}`, W - 74, 82);
+    }
+
+    function render2DTechnicalDraftCanvas(totalSheets, stamp) {
+      const W = 2970, H = 2100; // A4 landscape at 254 DPI (10 px/mm)
+      const c = document.createElement('canvas');
+      c.width = W; c.height = H;
+      const ctx = c.getContext('2d');
+
+      drawEngineeringSheetFrame(ctx, W, H, '2D OPTICAL TABLE TECHNICAL DRAFT — TOP-DOWN LAB BLUEPRINT', 1, totalSheets, stamp);
+
+      // Layout regions: Left drawing area (52..2150), Right technical sidebar (2165..2918)
+      const drawAreaX = 165, drawAreaY = 195, drawAreaW = 1920, drawAreaH = 1745;
+      const scale = Math.min(drawAreaW / TABLE_WIDTH_MM, drawAreaH / TABLE_DEPTH_MM);
+      const tW = TABLE_WIDTH_MM * scale;
+      const tH = TABLE_DEPTH_MM * scale;
+      const ox = drawAreaX + (drawAreaW - tW) / 2;
+      const oy = drawAreaY + (drawAreaH - tH) / 2;
+      const toX = mm => ox + mm * scale;
+      const toY = mm => oy + mm * scale;
+
+      // Table surface fill & perimeter
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(ox, oy, tW, tH);
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 3.5;
+      ctx.strokeRect(ox, oy, tW, tH);
+
+      // Major 4-hole gridlines (100 mm on 25 mm pitch)
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1.2;
+      for (let ix = 0; ix < GRID_COLS; ix += 4) {
+        const px = toX(holeToMM(ix));
+        ctx.beginPath(); ctx.moveTo(px, oy); ctx.lineTo(px, oy + tH); ctx.stroke();
+      }
+      for (let iz = 0; iz < GRID_ROWS; iz += 4) {
+        const py = toY(holeZToMM(iz));
+        ctx.beginPath(); ctx.moveTo(ox, py); ctx.lineTo(ox + tW, py); ctx.stroke();
+      }
+
+      // Tapped hole dots
+      ctx.fillStyle = '#cbd5e1';
+      const holeR = Math.max(1.4, Math.min(3.0, scale * 2.2));
+      for (let ix = 0; ix < GRID_COLS; ix++) {
+        const px = toX(holeToMM(ix));
+        for (let iz = 0; iz < GRID_ROWS; iz++) {
+          const py = toY(holeZToMM(iz));
+          ctx.beginPath();
+          ctx.arc(px, py, holeR, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // Axis coordinate rulers on all 4 edges (Cols A..BF, Rows 1..N with origin at bottom-left)
+      const colStep = GRID_COLS > 44 ? 2 : 1;
+      const rowStep = GRID_ROWS > 44 ? 2 : 1;
+      ctx.fillStyle = '#334155';
+      ctx.font = 'bold 16px ui-monospace, SFMono-Regular, Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let ix = 0; ix < GRID_COLS; ix++) {
+        if (ix % colStep !== 0 && ix !== GRID_COLS - 1) continue;
+        const px = toX(holeToMM(ix));
+        const lbl = colIdxToLabel(ix);
+        ctx.fillText(lbl, px, oy - 18);
+        ctx.fillText(lbl, px, oy + tH + 20);
+      }
+      for (let iz = 0; iz < GRID_ROWS; iz++) {
+        const taRow = hzToTaRow(iz);
+        if (taRow % rowStep !== 0 && taRow !== 1 && taRow !== GRID_ROWS) continue;
+        const py = toY(holeZToMM(iz));
+        ctx.textAlign = 'right';
+        ctx.fillText(String(taRow), ox - 12, py);
+        ctx.textAlign = 'left';
+        ctx.fillText(String(taRow), ox + tW + 12, py);
+      }
+
+      // Engineering Dimension Lines (Width top, Depth left)
+      ctx.strokeStyle = '#0f172a';
+      ctx.fillStyle = '#0f172a';
+      ctx.lineWidth = 1.8;
+      // Top width dimension
+      const dimY = oy - 52;
+      ctx.beginPath();
+      ctx.moveTo(ox, oy - 6); ctx.lineTo(ox, dimY - 8);
+      ctx.moveTo(ox + tW, oy - 6); ctx.lineTo(ox + tW, dimY - 8);
+      ctx.moveTo(ox, dimY); ctx.lineTo(ox + tW, dimY);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(ox, dimY); ctx.lineTo(ox + 14, dimY - 5); ctx.lineTo(ox + 14, dimY + 5); ctx.closePath(); ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(ox + tW, dimY); ctx.lineTo(ox + tW - 14, dimY - 5); ctx.lineTo(ox + tW - 14, dimY + 5); ctx.closePath(); ctx.fill();
+      const wTxt = `${TABLE_WIDTH_MM} mm  (${GRID_COLS} cols · ${GRID_PITCH_MM} mm ${GRID_THREAD} pitch · margin ${GRID_MARGIN_X.toFixed(1)} mm)`;
+      ctx.font = 'bold 20px system-ui, -apple-system, sans-serif';
+      const wTw = ctx.measureText(wTxt).width + 24;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(ox + tW / 2 - wTw / 2, dimY - 14, wTw, 28);
+      ctx.fillStyle = '#0f172a';
+      ctx.textAlign = 'center';
+      ctx.fillText(wTxt, ox + tW / 2, dimY + 1);
+
+      // Left depth dimension
+      const dimX = ox - 62;
+      ctx.beginPath();
+      ctx.moveTo(ox - 6, oy); ctx.lineTo(dimX - 8, oy);
+      ctx.moveTo(ox - 6, oy + tH); ctx.lineTo(dimX - 8, oy + tH);
+      ctx.moveTo(dimX, oy); ctx.lineTo(dimX, oy + tH);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(dimX, oy); ctx.lineTo(dimX - 5, oy + 14); ctx.lineTo(dimX + 5, oy + 14); ctx.closePath(); ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(dimX, oy + tH); ctx.lineTo(dimX - 5, oy + tH - 14); ctx.lineTo(dimX + 5, oy + tH - 14); ctx.closePath(); ctx.fill();
+      ctx.save();
+      ctx.translate(dimX, oy + tH / 2);
+      ctx.rotate(-Math.PI / 2);
+      const dTxt = `${TABLE_DEPTH_MM} mm  (${GRID_ROWS} rows · margin ${GRID_MARGIN_Z.toFixed(1)} mm)`;
+      const dTw = ctx.measureText(dTxt).width + 24;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(-dTw / 2, -14, dTw, 28);
+      ctx.fillStyle = '#0f172a';
+      ctx.textAlign = 'center';
+      ctx.fillText(dTxt, 0, 1);
+      ctx.restore();
+
+      // Origin Datum Marker at (A, 1) -> ix=0, iz=GRID_ROWS-1
+      const origPx = toX(holeToMM(0));
+      const origPy = toY(holeZToMM(GRID_ROWS - 1));
+      ctx.strokeStyle = '#dc2626';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(origPx, origPy, 10, 0, Math.PI * 2);
+      ctx.moveTo(origPx - 16, origPy); ctx.lineTo(origPx + 24, origPy);
+      ctx.moveTo(origPx, origPy + 16); ctx.lineTo(origPx, origPy - 24);
+      ctx.stroke();
+      ctx.fillStyle = '#dc2626';
+      ctx.font = 'bold 17px system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText('DATUM (A,1)', origPx + 14, origPy + 42);
+
+      // Marked CAD Zones (state.zones)
+      const visibleZones = (state.zones || []).filter(z => z.visible !== false);
+      for (const z of visibleZones) {
+        const c1 = Math.max(0, Math.min(GRID_COLS - 1, colLabelToIdx(z.colStart || 'A')));
+        const c2 = Math.max(0, Math.min(GRID_COLS - 1, colLabelToIdx(z.colEnd || 'J')));
+        const r1 = Math.max(1, Math.min(GRID_ROWS, Number(z.rowStart) || 1));
+        const r2 = Math.max(1, Math.min(GRID_ROWS, Number(z.rowEnd) || 10));
+        const minX = holeToMM(Math.min(c1, c2)) - GRID_PITCH_MM * 0.5;
+        const maxX = holeToMM(Math.max(c1, c2)) + GRID_PITCH_MM * 0.5;
+        const izA = GRID_ROWS - Math.max(r1, r2);
+        const izB = GRID_ROWS - Math.min(r1, r2);
+        const minZ = holeZToMM(izA) - GRID_PITCH_MM * 0.5;
+        const maxZ = holeZToMM(izB) + GRID_PITCH_MM * 0.5;
+        const zx = toX(minX), zy = toY(minZ), zw = (maxX - minX) * scale, zh = (maxZ - minZ) * scale;
+        const zCol = z.color || '#0284c7';
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(zx, zy, zw, zh);
+        ctx.clip();
+        ctx.fillStyle = zCol + '14';
+        ctx.fillRect(zx, zy, zw, zh);
+        ctx.strokeStyle = zCol + '38';
+        ctx.lineWidth = 1.2;
+        for (let h = -zh; h < zw + zh; h += 26) {
+          ctx.beginPath();
+          ctx.moveTo(zx + h, zy);
+          ctx.lineTo(zx + h - zh, zy + zh);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        ctx.save();
+        ctx.strokeStyle = zCol;
+        ctx.lineWidth = 2.8;
+        ctx.setLineDash([14, 8]);
+        ctx.strokeRect(zx, zy, zw, zh);
+        ctx.restore();
+
+        ctx.fillStyle = zCol;
+        ctx.font = 'bold 20px system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(z.label || 'Marked Zone', zx + 12, zy + 26);
+        ctx.font = '600 16px ui-monospace, monospace';
+        const spanTxt = `${colIdxToLabel(Math.min(c1,c2))},${Math.min(r1,r2)} → ${colIdxToLabel(Math.max(c1,c2))},${Math.max(r1,r2)} (${Math.round(maxX-minX)}×${Math.round(maxZ-minZ)} mm)`;
+        ctx.fillText(spanTxt, zx + 12, zy + 48);
+      }
+
+      // Optical Fiber Patch Cords (FiberDock -> Collimator)
+      const fiberRoutes = [];
+      for (const l of state.components) {
+        if (!isLaserType(l.type) || !l.outputs) continue;
+        const spec = LASER_HEAD_SPECS[l.type];
+        for (const [portKey, outCfg] of Object.entries(l.outputs)) {
+          if (!outCfg || outCfg.mode !== 'fiberdock' || !outCfg.fiberTargetId) continue;
+          const target = state.components.find(cp => cp.id === outCfg.fiberTargetId && cp.type === 'fiber_collimator');
+          if (!target) continue;
+          const portSpec = spec?.ports?.find(p => p.key === portKey);
+          const yawRad = THREE.MathUtils.degToRad(l.yaw || 0);
+          const lx = portSpec ? portSpec.localPos.x : 0;
+          const lz = portSpec ? portSpec.localPos.z : 0;
+          const sx = l.x + lx * Math.cos(yawRad) + lz * Math.sin(yawRad);
+          const sz = l.z - lx * Math.sin(yawRad) + lz * Math.cos(yawRad);
+          fiberRoutes.push({ fromComp: l, portKey, toComp: target, sx, sz, tx: target.x, tz: target.z });
+
+          ctx.save();
+          ctx.strokeStyle = '#d97706';
+          ctx.lineWidth = 3.2;
+          ctx.setLineDash([12, 7]);
+          const mx = (toX(sx) + toX(target.x)) / 2;
+          const my = (toY(sz) + toY(target.z)) / 2 - 40;
+          ctx.beginPath();
+          ctx.moveTo(toX(sx), toY(sz));
+          ctx.quadraticCurveTo(mx, my, toX(target.x), toY(target.z));
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // Traced Laser Beam Paths (solid = base deck Y<=75mm, dashed = elevated deck Y>75mm)
+      const segs = state.beamSegments || [];
+      for (const s of segs) {
+        const x0 = toX(s.x0), y0 = toY(s.z0);
+        const x1 = toX(s.x1), y1 = toY(s.z1);
+        const lenPx = Math.hypot(x1 - x0, y1 - y0);
+        if (lenPx < 2) continue;
+        const avgY = (s.y0 + s.y1) / 2;
+        const isUpper = avgY > 75;
+        ctx.save();
+        ctx.strokeStyle = s.color || '#ef4444';
+        ctx.lineWidth = Math.max(2.0, Math.min(4.2, 1.8 + Math.log10(Math.max(1, s.powerMW || 1)) * 0.7));
+        if (isUpper) ctx.setLineDash([10, 6]);
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (lenPx > 32) {
+          const ang = Math.atan2(y1 - y0, x1 - x0);
+          const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+          ctx.fillStyle = s.color || '#ef4444';
+          ctx.beginPath();
+          ctx.moveTo(mx + Math.cos(ang) * 7, my + Math.sin(ang) * 7);
+          ctx.lineTo(mx + Math.cos(ang + 2.55) * 9, my + Math.sin(ang + 2.55) * 9);
+          ctx.lineTo(mx + Math.cos(ang - 2.55) * 9, my + Math.sin(ang - 2.55) * 9);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // Clamping Fork Bolt Hole Markers
+      for (const comp of state.components) {
+        const fork = resolveForkAnchor(comp);
+        if (!fork) continue;
+        const fx = toX(fork.ax), fy = toY(fork.az);
+        const cx = toX(comp.x), cy = toY(comp.z);
+        ctx.save();
+        ctx.strokeStyle = '#0891b2';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(fx, fy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(fx, fy, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#0891b2';
+        ctx.beginPath();
+        ctx.arc(fx, fy, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Optical Component 2D Symbols
+      const drawOpticalSymbol2D = (comp) => {
+        const cx = toX(comp.x), cy = toY(comp.z);
+        const yawRad = THREE.MathUtils.degToRad(comp.yaw || 0);
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(-yawRad);
+
+        const t = comp.type;
+        if (t === 'toptica_tapro' || t === 'toptica_dlpro') {
+          const spec = LASER_HEAD_SPECS[t];
+          const bw = spec.bodyL * scale, bh = spec.bodyW * scale;
+          ctx.fillStyle = '#e2e8f0';
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 3;
+          ctx.fillRect(-bw / 2, -bh / 2, bw, bh);
+          ctx.strokeRect(-bw / 2, -bh / 2, bw, bh);
+          ctx.fillStyle = '#dc2626';
+          for (const p of spec.ports) {
+            const px = p.localPos.x * scale, py = p.localPos.z * scale;
+            ctx.beginPath();
+            ctx.arc(px, py, 5, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.fillStyle = '#0f172a';
+          ctx.font = `bold ${Math.max(15, Math.min(24, Math.round(bh * 0.22)))}px system-ui, sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(comp.label || spec.name, 0, -bh * 0.10);
+          ctx.fillStyle = '#475569';
+          ctx.font = `600 ${Math.max(13, Math.min(18, Math.round(bh * 0.16)))}px ui-monospace, monospace`;
+          ctx.fillText(`${comp.wavelengthNm || 780} nm · ${spec.bodyL}×${spec.bodyW} mm`, 0, bh * 0.14);
+        } else if (t === 'mirror' || t === 'd_mirror') {
+          const len = Math.max(22, 28 * scale);
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 4;
+          ctx.beginPath();
+          ctx.moveTo(0, -len / 2);
+          ctx.lineTo(0, t === 'd_mirror' ? len * 0.22 : len / 2);
+          ctx.stroke();
+          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = '#475569';
+          const yEnd = t === 'd_mirror' ? len * 0.22 : len / 2;
+          for (let y = -len / 2 + 2; y <= yEnd - 2; y += 6) {
+            ctx.beginPath();
+            ctx.moveTo(0, y);
+            ctx.lineTo(-7, y - 5);
+            ctx.stroke();
+          }
+        } else if (t === 'periscope_mirror') {
+          const r = Math.max(14, 18 * scale);
+          ctx.fillStyle = '#e0f2fe';
+          ctx.strokeStyle = '#0369a1';
+          ctx.lineWidth = 2.6;
+          ctx.beginPath();
+          ctx.arc(0, 0, r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(0, -r * 0.75); ctx.lineTo(0, r * 0.75);
+          ctx.stroke();
+          ctx.fillStyle = '#0369a1';
+          ctx.font = 'bold 14px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText((comp.y || 50) > 85 ? '↓' : '↑', 0, 0);
+        } else if (t === 'pbs' || t === 'npbs') {
+          const s = Math.max(20, 26 * scale);
+          ctx.fillStyle = t === 'pbs' ? '#eff6ff' : '#f0fdf4';
+          ctx.strokeStyle = t === 'pbs' ? '#1d4ed8' : '#15803d';
+          ctx.lineWidth = 2.4;
+          ctx.fillRect(-s / 2, -s / 2, s, s);
+          ctx.strokeRect(-s / 2, -s / 2, s, s);
+          ctx.beginPath();
+          ctx.moveTo(-s / 2, s / 2);
+          ctx.lineTo(s / 2, -s / 2);
+          ctx.stroke();
+        } else if (t === 'lens') {
+          const h = Math.max(22, 28 * scale);
+          ctx.fillStyle = '#e0f2fe';
+          ctx.strokeStyle = '#0284c7';
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.moveTo(0, -h / 2);
+          ctx.quadraticCurveTo(8, 0, 0, h / 2);
+          ctx.quadraticCurveTo(-8, 0, 0, -h / 2);
+          ctx.fill();
+          ctx.stroke();
+        } else if (t === 'hwp' || t === 'qwp') {
+          const h = Math.max(20, 26 * scale);
+          ctx.fillStyle = t === 'hwp' ? '#fef3c7' : '#fae8ff';
+          ctx.strokeStyle = t === 'hwp' ? '#b45309' : '#9333ea';
+          ctx.lineWidth = 2.4;
+          ctx.fillRect(-4, -h / 2, 8, h);
+          ctx.strokeRect(-4, -h / 2, 8, h);
+        } else if (t === 'aom' || t === 'eom') {
+          const bw = Math.max(28, 38 * scale), bh = Math.max(18, 24 * scale);
+          ctx.fillStyle = t === 'aom' ? '#fef2f2' : '#f5f3ff';
+          ctx.strokeStyle = t === 'aom' ? '#b91c1c' : '#6d28d9';
+          ctx.lineWidth = 2.5;
+          ctx.fillRect(-bw / 2, -bh / 2, bw, bh);
+          ctx.strokeRect(-bw / 2, -bh / 2, bw, bh);
+          ctx.fillStyle = t === 'aom' ? '#b91c1c' : '#6d28d9';
+          ctx.fillRect(-bw * 0.35, -bh / 2 - 4, bw * 0.7, 4);
+        } else if (t === 'rb_cell') {
+          const bw = Math.max(36, 72 * scale), bh = Math.max(16, 25 * scale);
+          ctx.fillStyle = '#fce7f3';
+          ctx.strokeStyle = '#be185d';
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.roundRect(-bw / 2, -bh / 2, bw, bh, bh / 2);
+          ctx.fill();
+          ctx.stroke();
+        } else if (t === 'fiber_collimator') {
+          const bw = Math.max(18, 26 * scale), bh = Math.max(12, 16 * scale);
+          ctx.fillStyle = '#fef3c7';
+          ctx.strokeStyle = '#b45309';
+          ctx.lineWidth = 2.4;
+          ctx.fillRect(-bw / 2, -bh / 2, bw, bh);
+          ctx.strokeRect(-bw / 2, -bh / 2, bw, bh);
+          ctx.beginPath();
+          ctx.moveTo(bw / 2, -bh * 0.3); ctx.lineTo(bw / 2 + 6, 0); ctx.lineTo(bw / 2, bh * 0.3);
+          ctx.stroke();
+        } else if (t === 'beam_expander') {
+          const bw = Math.max(38, 70 * scale), bh = Math.max(18, 26 * scale);
+          ctx.fillStyle = '#f1f5f9';
+          ctx.strokeStyle = '#334155';
+          ctx.lineWidth = 2.2;
+          ctx.fillRect(-bw / 2, -bh / 2, bw, bh);
+          ctx.strokeRect(-bw / 2, -bh / 2, bw, bh);
+          ctx.beginPath();
+          ctx.moveTo(-bw / 2 + 4, -bh / 2); ctx.lineTo(-bw / 2 + 4, bh / 2);
+          ctx.moveTo(bw / 2 - 4, -bh / 2); ctx.lineTo(bw / 2 - 4, bh / 2);
+          ctx.stroke();
+        } else if (t === 'glass_plate') {
+          const h = Math.max(24, 34 * scale);
+          ctx.fillStyle = '#e0f2fe';
+          ctx.strokeStyle = '#0369a1';
+          ctx.lineWidth = 2;
+          ctx.fillRect(-5, -h / 2, 10, h);
+          ctx.strokeRect(-5, -h / 2, 10, h);
+        } else if (t === 'slit' || t === 'knife_edge' || t === 'iris') {
+          const h = Math.max(20, 26 * scale);
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.moveTo(0, -h / 2); ctx.lineTo(0, -4);
+          ctx.moveTo(0, 4); ctx.lineTo(0, h / 2);
+          ctx.stroke();
+        } else if (t === 'beam_dump') {
+          const r = Math.max(11, 14 * scale);
+          ctx.fillStyle = '#1e293b';
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 2;
+          ctx.fillRect(-r, -r * 0.75, r * 1.6, r * 1.5);
+          ctx.strokeRect(-r, -r * 0.75, r * 1.6, r * 1.5);
+        } else if (t === 'detector') {
+          const r = Math.max(11, 14 * scale);
+          ctx.fillStyle = '#dcfce7';
+          ctx.strokeStyle = '#15803d';
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.arc(0, 0, r, -Math.PI / 2, Math.PI / 2, true);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        } else {
+          const r = Math.max(14, 18 * scale);
+          ctx.strokeStyle = '#475569';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([4, 3]);
+          ctx.strokeRect(-r, -r, r * 2, r * 2);
+        }
+        ctx.restore();
+      };
+
+      state.components.forEach(drawOpticalSymbol2D);
+
+      // Numbered Callout Badges (1..N) with collision avoidance
+      const placedBadges = [];
+      const badgeR = state.components.length > 60 ? 11.5 : 13.5;
+      state.components.forEach((comp, idx) => {
+        const cx = toX(comp.x), cy = toY(comp.z);
+        const offsets = [
+          [20, -20], [20, 20], [-20, -20], [-20, 20],
+          [0, -26], [28, 0], [0, 26], [-28, 0],
+          [32, -28], [-32, -28], [32, 28], [-32, 28]
+        ];
+        let bx = cx + 20, by = cy - 20;
+        for (const [dx, dy] of offsets) {
+          const tx = cx + dx, ty = cy + dy;
+          const collides = placedBadges.some(p => Math.hypot(p.x - tx, p.y - ty) < badgeR * 2.05);
+          if (!collides) { bx = tx; by = ty; break; }
+        }
+        placedBadges.push({ x: bx, y: by });
+
+        ctx.strokeStyle = '#64748b';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(bx, by);
+        ctx.stroke();
+
+        ctx.fillStyle = (comp.y || 50) > 75 ? '#0369a1' : '#0f172a';
+        ctx.beginPath();
+        ctx.arc(bx, by, badgeR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = `bold ${badgeR > 12 ? 14 : 12}px system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(idx + 1), bx, by + 0.5);
+      });
+
+      // === RIGHT SIDEBAR PANEL ===
+      const sbX = 2160, sbW = 758;
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(sbX - 18, 110);
+      ctx.lineTo(sbX - 18, H - 52);
+      ctx.stroke();
+
+      let sy = 132;
+      const drawSbHeader = (title) => {
+        ctx.fillStyle = '#f1f5f9';
+        ctx.fillRect(sbX, sy, sbW, 34);
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(sbX, sy, sbW, 34);
+        ctx.fillStyle = '#0f172a';
+        ctx.font = 'bold 18px system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(title, sbX + 12, sy + 17);
+        sy += 46;
+      };
+
+      // 1. Optical Symbol & Line Legend
+      drawSbHeader('1. SYMBOL & BEAM LEGEND');
+      const legendItems = [
+        ['Mirror / D-Mirror', '#0f172a', 'mirror'],
+        ['PBS / NPBS Cube', '#1d4ed8', 'pbs'],
+        ['Lens (LMR1)', '#0284c7', 'lens'],
+        ['Waveplate (λ/2, λ/4)', '#b45309', 'wp'],
+        ['AOM / EOM Modulator', '#b91c1c', 'aom'],
+        ['Periscope (↑/↓ Height)', '#0369a1', 'peri'],
+        ['Rb-87 Vapor Cell', '#be185d', 'rb'],
+        ['Photodiode / Dump', '#15803d', 'pd'],
+        ['M6 Fork Bolt Hole (◎)', '#0891b2', 'fork'],
+        ['PM Fiber Patch Cord', '#d97706', 'fiber'],
+        ['Base Beam (Y ≤ 75mm)', '#dc2626', 'beam_lo'],
+        ['Upper Beam (Y > 75mm)', '#dc2626', 'beam_hi']
+      ];
+      ctx.font = '600 16px system-ui, sans-serif';
+      legendItems.forEach((item, i) => {
+        const col = i % 2, row = Math.floor(i / 2);
+        const lx = sbX + 12 + col * 375, ly = sy + row * 34;
+        ctx.save();
+        ctx.strokeStyle = item[1];
+        ctx.fillStyle = item[1];
+        ctx.lineWidth = 2.5;
+        if (item[2] === 'mirror') {
+          ctx.beginPath(); ctx.moveTo(lx + 12, ly - 10); ctx.lineTo(lx + 12, ly + 10); ctx.stroke();
+          ctx.lineWidth = 1.4;
+          for (let k = -8; k <= 8; k += 5) { ctx.beginPath(); ctx.moveTo(lx + 12, ly + k); ctx.lineTo(lx + 6, ly + k - 4); ctx.stroke(); }
+        } else if (item[2] === 'pbs') {
+          ctx.strokeRect(lx + 4, ly - 9, 18, 18);
+          ctx.beginPath(); ctx.moveTo(lx + 4, ly + 9); ctx.lineTo(lx + 22, ly - 9); ctx.stroke();
+        } else if (item[2] === 'lens') {
+          ctx.beginPath(); ctx.moveTo(lx + 13, ly - 10); ctx.quadraticCurveTo(lx + 19, ly, lx + 13, ly + 10); ctx.quadraticCurveTo(lx + 7, ly, lx + 13, ly - 10); ctx.stroke();
+        } else if (item[2] === 'wp') {
+          ctx.fillStyle = '#fef3c7'; ctx.fillRect(lx + 9, ly - 10, 8, 20); ctx.strokeRect(lx + 9, ly - 10, 8, 20);
+        } else if (item[2] === 'aom') {
+          ctx.fillStyle = '#fef2f2'; ctx.fillRect(lx + 2, ly - 8, 22, 16); ctx.strokeRect(lx + 2, ly - 8, 22, 16);
+        } else if (item[2] === 'peri') {
+          ctx.beginPath(); ctx.arc(lx + 13, ly, 9, 0, Math.PI * 2); ctx.stroke();
+        } else if (item[2] === 'rb') {
+          ctx.beginPath(); ctx.roundRect(lx + 1, ly - 7, 24, 14, 7); ctx.stroke();
+        } else if (item[2] === 'pd') {
+          ctx.beginPath(); ctx.arc(lx + 14, ly, 9, -Math.PI / 2, Math.PI / 2, true); ctx.closePath(); ctx.stroke();
+        } else if (item[2] === 'fork') {
+          ctx.beginPath(); ctx.arc(lx + 13, ly, 6, 0, Math.PI * 2); ctx.stroke();
+          ctx.beginPath(); ctx.arc(lx + 13, ly, 2, 0, Math.PI * 2); ctx.fill();
+        } else if (item[2] === 'fiber') {
+          ctx.setLineDash([7, 4]); ctx.beginPath(); ctx.moveTo(lx + 1, ly); ctx.lineTo(lx + 26, ly); ctx.stroke();
+        } else if (item[2] === 'beam_lo') {
+          ctx.beginPath(); ctx.moveTo(lx + 1, ly); ctx.lineTo(lx + 26, ly); ctx.stroke();
+        } else if (item[2] === 'beam_hi') {
+          ctx.setLineDash([7, 4]); ctx.beginPath(); ctx.moveTo(lx + 1, ly); ctx.lineTo(lx + 26, ly); ctx.stroke();
+        }
+        ctx.restore();
+        ctx.fillStyle = '#1e293b';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(item[0], lx + 36, ly);
+      });
+      sy += Math.ceil(legendItems.length / 2) * 34 + 14;
+
+      // 2. Lab Hardware Count Summary
+      drawSbHeader('2. LAB HARDWARE SUMMARY');
+      const typeCounts = new Map();
+      let forkCount = 0;
+      let fiberDockCount = 0;
+      for (const comp of state.components) {
+        const k = getShortMountName(comp);
+        typeCounts.set(k, (typeCounts.get(k) || 0) + 1);
+        if (!isLaserType(comp.type) && comp.type !== 'custom_cad') forkCount++;
+        if (isLaserType(comp.type) && comp.outputs) {
+          for (const o of Object.values(comp.outputs)) {
+            if (o && o.mode === 'fiberdock') fiberDockCount++;
+          }
+        }
+      }
+      if (fiberDockCount > 0) typeCounts.set('TOPTICA FiberDock', fiberDockCount);
+      if (forkCount > 0) typeCounts.set('Pedestal + Clamp Fork', forkCount);
+      const countEntries = [...typeCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 14);
+      ctx.font = '600 16px system-ui, sans-serif';
+      countEntries.forEach(([name, qty], i) => {
+        const col = i % 2, row = Math.floor(i / 2);
+        const lx = sbX + 12 + col * 375, ly = sy + row * 28;
+        ctx.fillStyle = '#334155';
+        ctx.textAlign = 'left';
+        ctx.fillText(name.slice(0, 24), lx, ly);
+        ctx.fillStyle = '#0f172a';
+        ctx.font = 'bold 16px ui-monospace, monospace';
+        ctx.textAlign = 'right';
+        ctx.fillText(`×${qty}`, lx + 350, ly);
+        ctx.font = '600 16px system-ui, sans-serif';
+      });
+      sy += Math.ceil(Math.max(1, countEntries.length) / 2) * 28 + 18;
+
+      // 3. Marked CAD Zones & Notes
+      drawSbHeader('3. MARKED ZONES & IMPLEMENTATION NOTES');
+      ctx.font = '500 15.5px system-ui, sans-serif';
+      ctx.fillStyle = '#334155';
+      ctx.textAlign = 'left';
+      if (visibleZones.length === 0) {
+        ctx.fillText('• No marked CAD zones active on bench.', sbX + 12, sy);
+        sy += 26;
+      } else {
+        visibleZones.slice(0, 4).forEach(z => {
+          ctx.fillStyle = z.color || '#0284c7';
+          ctx.fillRect(sbX + 12, sy - 7, 12, 12);
+          ctx.fillStyle = '#0f172a';
+          ctx.fillText(`${z.label || 'Zone'}: ${z.colStart},${z.rowStart} → ${z.colEnd},${z.rowEnd}`, sbX + 32, sy);
+          sy += 26;
+        });
+      }
+      const uniqueHeights = [...new Set(state.components.map(cp => Math.round(cp.y || 50)))].sort((a, b) => a - b);
+      ctx.fillStyle = '#334155';
+      ctx.fillText(`• Badge colors: Dark = Base Deck (≤75 mm), Blue = Upper Deck (>75 mm).`, sbX + 12, sy + 6);
+      ctx.fillText(`• Cyan rings (◎) indicate exact ${GRID_THREAD} clamping fork bolt holes.`, sbX + 12, sy + 30);
+      ctx.fillText(`• Beam Height Tiers: ${uniqueHeights.length ? uniqueHeights.map(h => h + ' mm').join(', ') : 'None'}.`, sbX + 12, sy + 54);
+      ctx.fillText(`• Badge numbers (#1–#${state.components.length}) match the Lab BOM Table (Page 4+).`, sbX + 12, sy + 78);
+
+      // 4. ISO/ANSI Engineering Title Block (bottom-right)
+      const tbY = H - 365, tbH = 313;
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(sbX, tbY, sbW, tbH);
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(sbX, tbY, sbW, tbH);
+
+      ctx.lineWidth = 1.5;
+      const rowsY = [tbY + 70, tbY + 135, tbY + 195, tbY + 255];
+      rowsY.forEach(ry => { ctx.beginPath(); ctx.moveTo(sbX, ry); ctx.lineTo(sbX + sbW, ry); ctx.stroke(); });
+      ctx.beginPath();
+      ctx.moveTo(sbX + 380, tbY + 135); ctx.lineTo(sbX + 380, tbY + tbH);
+      ctx.moveTo(sbX + 570, tbY + 195); ctx.lineTo(sbX + 570, tbY + tbH);
+      ctx.stroke();
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 26px system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText('GRAVION — LAB IMPLEMENTATION DRAFT', sbX + 16, tbY + 28);
+      ctx.fillStyle = '#475569';
+      ctx.font = '600 16px system-ui, sans-serif';
+      ctx.fillText('Cold-Atom Gravimeter Optical Table Engineering Blueprint', sbX + 16, tbY + 54);
+
+      const cell = (label, val, x, y) => {
+        ctx.fillStyle = '#64748b';
+        ctx.font = 'bold 13px system-ui, sans-serif';
+        ctx.fillText(label, x + 12, y + 18);
+        ctx.fillStyle = '#0f172a';
+        ctx.font = 'bold 17px ui-monospace, monospace';
+        ctx.fillText(val, x + 12, y + 43);
+      };
+      cell('OPTICAL TABLE SPECIFICATION', `${TABLE_WIDTH_MM} × ${TABLE_DEPTH_MM} × ${TABLE_THICKNESS_MM} mm  |  ${GRID_COLS}×${GRID_ROWS} ${GRID_THREAD} (${GRID_PITCH_MM} mm pitch)`, sbX, tbY + 70);
+      cell('ORIGIN DATUM', `(A, 1) Front-Left (${GRID_MARGIN_X.toFixed(1)}, ${(TABLE_DEPTH_MM - GRID_MARGIN_Z).toFixed(1)} mm)`, sbX, tbY + 135);
+      cell('UNITS / PROJECTION', 'Millimeters (mm) · Orthographic Top', sbX + 380, tbY + 135);
+      cell('DRAWING SCALE', `1 : ${(10 / scale).toFixed(1)}  (at A4 Landscape)`, sbX, tbY + 195);
+      cell('COMPONENTS', `${state.components.length} items`, sbX + 380, tbY + 195);
+      cell('FIBER LINKS', `${fiberRoutes.length} patch cords`, sbX + 570, tbY + 195);
+      cell('GENERATED DATE', stamp, sbX, tbY + 255);
+      cell('SHEET', `1 OF ${totalSheets}`, sbX + 380, tbY + 255);
+      cell('STATUS', 'LAB BUILD READY', sbX + 570, tbY + 255);
+
+      return c.toDataURL('image/png');
+    }
+
+    function render2DElevationSheetCanvas(totalSheets, stamp) {
+      const W = 2970, H = 2100;
+      const c = document.createElement('canvas');
+      c.width = W; c.height = H;
+      const ctx = c.getContext('2d');
+
+      drawEngineeringSheetFrame(ctx, W, H, '2D ELEVATIONS, BEAM HEIGHT PROFILE & LAB ASSEMBLY REFERENCE', 2, totalSheets, stamp);
+
+      let maxY = 180;
+      for (const cp of state.components) maxY = Math.max(maxY, (cp.y || 50) + 55);
+      for (const s of (state.beamSegments || [])) maxY = Math.max(maxY, s.y0 + 30, s.y1 + 30);
+      maxY = Math.ceil(maxY / 50) * 50;
+
+      const drawElevationBox = (bx, by, bw, bh, title, axisLenMM, axisLabel, isFront) => {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(bx, by, bw, bh);
+
+        ctx.fillStyle = '#f1f5f9';
+        ctx.fillRect(bx, by, bw, 42);
+        ctx.fillStyle = '#0f172a';
+        ctx.font = 'bold 20px system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(title, bx + 16, by + 21);
+
+        const padL = 95, padR = 72, padT = 75, padB = 95;
+        const plotW = bw - padL - padR;
+        const plotH = bh - padT - padB;
+        const px0 = bx + padL, pyTop = by + padT;
+        const tableDrawH = Math.min(80, plotH * 0.16);
+        const yZero = pyTop + plotH - tableDrawH;
+        const scaleH = (yZero - pyTop) / maxY;
+        const scaleA = plotW / axisLenMM;
+
+        const mapA = mm => px0 + mm * scaleA;
+        const mapY = mm => yZero - mm * scaleH;
+
+        ctx.font = '600 15px ui-monospace, monospace';
+        ctx.textAlign = 'right';
+        for (let hy = 0; hy <= maxY; hy += 50) {
+          const py = mapY(hy);
+          ctx.strokeStyle = hy === 0 ? '#0f172a' : '#e2e8f0';
+          ctx.lineWidth = hy === 0 ? 2.5 : 1.2;
+          ctx.beginPath(); ctx.moveTo(px0, py); ctx.lineTo(px0 + plotW, py); ctx.stroke();
+          ctx.fillStyle = '#475569';
+          ctx.fillText(`${hy} mm`, px0 - 12, py);
+        }
+
+        ctx.fillStyle = '#cbd5e1';
+        ctx.fillRect(px0, yZero, plotW, tableDrawH);
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(px0, yZero, plotW, tableDrawH);
+        ctx.fillStyle = '#334155';
+        ctx.font = 'bold 16px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(`OPTICAL TABLE TOP (Y = 0 mm) · Thickness ${TABLE_THICKNESS_MM} mm`, px0 + plotW / 2, yZero + tableDrawH / 2);
+
+        const stepMM = axisLenMM > 1800 ? 300 : 200;
+        ctx.fillStyle = '#475569';
+        ctx.font = '600 15px ui-monospace, monospace';
+        for (let mm = 0; mm <= axisLenMM; mm += stepMM) {
+          const px = mapA(mm);
+          ctx.beginPath(); ctx.moveTo(px, yZero + tableDrawH); ctx.lineTo(px, yZero + tableDrawH + 8); ctx.stroke();
+          ctx.fillText(`${mm}`, px, yZero + tableDrawH + 24);
+        }
+        ctx.fillStyle = '#0f172a';
+        ctx.font = 'bold 16px system-ui, sans-serif';
+        ctx.fillText(axisLabel, px0 + plotW / 2, yZero + tableDrawH + 52);
+
+        const heights = [...new Set(state.components.map(cp => Math.round(cp.y || 50)))].sort((a, b) => a - b);
+        heights.forEach(hy => {
+          const py = mapY(hy);
+          ctx.save();
+          ctx.strokeStyle = '#0284c7';
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([8, 6]);
+          ctx.beginPath(); ctx.moveTo(px0, py); ctx.lineTo(px0 + plotW, py); ctx.stroke();
+          ctx.restore();
+          ctx.fillStyle = '#0369a1';
+          ctx.font = 'bold 14px ui-monospace, monospace';
+          ctx.textAlign = 'left';
+          ctx.fillText(`Y=${hy}`, px0 + plotW + 6, py);
+        });
+
+        state.components.forEach((cp) => {
+          const aVal = isFront ? cp.x : cp.z;
+          const px = mapA(aVal);
+          const py = mapY(cp.y || 50);
+          if (isLaserType(cp.type)) {
+            const spec = LASER_HEAD_SPECS[cp.type];
+            const hPx = spec.bodyH * scaleH;
+            const wPx = Math.max(24, (isFront ? spec.bodyL : spec.bodyW) * scaleA * 0.5);
+            ctx.fillStyle = '#e2e8f0';
+            ctx.strokeStyle = '#0f172a';
+            ctx.lineWidth = 2;
+            ctx.fillRect(px - wPx / 2, yZero - hPx, wPx, hPx);
+            ctx.strokeRect(px - wPx / 2, yZero - hPx, wPx, hPx);
+          } else {
+            ctx.strokeStyle = '#475569';
+            ctx.lineWidth = 3;
+            ctx.beginPath(); ctx.moveTo(px, yZero); ctx.lineTo(px, py); ctx.stroke();
+            ctx.fillStyle = (cp.y || 50) > 75 ? '#0284c7' : '#0f172a';
+            ctx.beginPath(); ctx.arc(px, py, 6, 0, Math.PI * 2); ctx.fill();
+          }
+        });
+
+        for (const s of (state.beamSegments || [])) {
+          const a0 = mapA(isFront ? s.x0 : s.z0), y0 = mapY(s.y0);
+          const a1 = mapA(isFront ? s.x1 : s.z1), y1 = mapY(s.y1);
+          ctx.strokeStyle = s.color || '#ef4444';
+          ctx.lineWidth = 2.6;
+          ctx.beginPath(); ctx.moveTo(a0, y0); ctx.lineTo(a1, y1); ctx.stroke();
+        }
+      };
+
+      drawElevationBox(76, 134, 1385, 860, `FRONT ELEVATION (X vs BEAM HEIGHT Y) — Width ${TABLE_WIDTH_MM} mm`, TABLE_WIDTH_MM, 'Table X Coordinate (mm)  [Left Edge → Right Edge]', true);
+      drawElevationBox(1505, 134, 1389, 860, `SIDE ELEVATION (Z vs BEAM HEIGHT Y) — Depth ${TABLE_DEPTH_MM} mm`, TABLE_DEPTH_MM, 'Table Z Coordinate (mm)  [Back Row → Front Row 1]', false);
+
+      const cardY = 1028, cardH = 990;
+      const drawCard = (cx, cw, title) => {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(cx, cardY, cw, cardH);
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(cx, cardY, cw, cardH);
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(cx, cardY, cw, 44);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 19px system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(title, cx + 16, cardY + 22);
+      };
+
+      // Card 1: Beam Height Tiers & Pedestal Setup Checklist
+      drawCard(76, 895, '1. BEAM HEIGHT TIERS & PEDESTAL CHECKLIST');
+      const tierMap = new Map();
+      state.components.forEach((cp, idx) => {
+        const yVal = Math.round(cp.y || 50);
+        if (!tierMap.has(yVal)) tierMap.set(yVal, []);
+        tierMap.get(yVal).push({ idx: idx + 1, cp });
+      });
+      let cy1 = cardY + 72;
+      const tiers = [...tierMap.entries()].sort((a, b) => a[0] - b[0]);
+      if (tiers.length === 0) {
+        ctx.fillStyle = '#64748b'; ctx.font = '17px system-ui, sans-serif';
+        ctx.fillText('No components placed on the optical table.', 96, cy1);
+      } else {
+        tiers.slice(0, 7).forEach(([hy, items]) => {
+          ctx.fillStyle = '#f1f5f9';
+          ctx.fillRect(94, cy1 - 18, 858, 36);
+          ctx.fillStyle = hy > 75 ? '#0369a1' : '#0f172a';
+          ctx.font = 'bold 18px ui-monospace, monospace';
+          ctx.fillText(`Y = ${hy} mm  (${items.length} components)`, 106, cy1);
+          cy1 += 32;
+          ctx.fillStyle = '#334155';
+          ctx.font = '500 15px system-ui, sans-serif';
+          const sample = items.slice(0, 7).map(it => `#${it.idx} ${it.cp.label}`).join(' · ');
+          ctx.fillText(sample.slice(0, 92) + (items.length > 7 ? ` (+${items.length - 7} more)` : ''), 106, cy1);
+          cy1 += 36;
+        });
+      }
+      cy1 = Math.max(cy1 + 20, cardY + 610);
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 17px system-ui, sans-serif';
+      ctx.fillText('RECOMMENDED LAB ASSEMBLY SEQUENCE:', 96, cy1);
+      cy1 += 30;
+      const steps = [
+        '1. Establish Datum (A,1) at front-left tapped hole and verify table level.',
+        '2. Mark CAD exclusion zones (e.g. vacuum chamber) with lab tape before bolting.',
+        '3. Mount TOPTICA laser head(s) first and verify native 50 mm beam height.',
+        '4. Set iris alignment targets at 50 mm height along primary optical axes.',
+        '5. Bolt clamping forks into cyan-marked M6 holes (see Sheet 1 & BOM Fork column).',
+        '6. Align AOMs to Bragg angle (+1st order on-axis) and verify RF shutter extinction.',
+        '7. Couple PM FiberDocks and check FC/APC collimator waist & polarization.'
+      ];
+      ctx.fillStyle = '#334155';
+      ctx.font = '500 15.5px system-ui, sans-serif';
+      steps.forEach(st => { ctx.fillText(st, 96, cy1); cy1 += 30; });
+
+      // Card 2: PM Fiber Patch Cord Map
+      drawCard(1002, 920, '2. PM FIBER PATCH CORD ROUTING MAP');
+      let cy2 = cardY + 72;
+      const fibers = [];
+      state.components.forEach((l, li) => {
+        if (!isLaserType(l.type) || !l.outputs) return;
+        for (const [pk, o] of Object.entries(l.outputs)) {
+          if (o && o.mode === 'fiberdock' && o.fiberTargetId) {
+            const ti = state.components.findIndex(cp => cp.id === o.fiberTargetId);
+            if (ti >= 0) {
+              const target = state.components[ti];
+              const distMM = Math.hypot(l.x - target.x, l.z - target.z);
+              const recM = Math.max(0.5, Math.ceil((distMM * 1.35) / 500) * 0.5);
+              fibers.push({
+                src: `#${li + 1} ${l.label} (${pk})`,
+                srcHole: `${colIdxToLabel(mmToNearestHole(l.x))},${hzToTaRow(mmToNearestHoleZ(l.z))}`,
+                dst: `#${ti + 1} ${target.label}`,
+                dstHole: `${colIdxToLabel(mmToNearestHole(target.x))},${hzToTaRow(mmToNearestHoleZ(target.z))}`,
+                distMM: Math.round(distMM),
+                recM: recM.toFixed(1),
+                eff: Math.round((o.fiberEfficiency ?? 0.65) * 100)
+              });
+            }
+          }
+        }
+      });
+      if (fibers.length === 0) {
+        ctx.fillStyle = '#64748b'; ctx.font = '17px system-ui, sans-serif';
+        ctx.fillText('No FiberDock → FC/APC Collimator patch cords configured.', 1022, cy2);
+      } else {
+        fibers.slice(0, 12).forEach((f, i) => {
+          ctx.fillStyle = i % 2 === 0 ? '#fffbeb' : '#ffffff';
+          ctx.fillRect(1018, cy2 - 16, 888, 62);
+          ctx.strokeStyle = '#fde68a';
+          ctx.lineWidth = 1.2;
+          ctx.strokeRect(1018, cy2 - 16, 888, 62);
+          ctx.fillStyle = '#92400e';
+          ctx.font = 'bold 16px system-ui, sans-serif';
+          ctx.fillText(`F${i + 1}: ${f.src} [${f.srcHole}]  →  ${f.dst} [${f.dstHole}]`, 1030, cy2 + 4);
+          ctx.fillStyle = '#475569';
+          ctx.font = '600 15px ui-monospace, monospace';
+          ctx.fillText(`Span: ${f.distMM} mm  |  Recommended PM Patch Cord: ≥ ${f.recM} m  |  Coupling η ≈ ${f.eff}%`, 1030, cy2 + 30);
+          cy2 += 72;
+        });
+      }
+
+      // Card 3: Active Lasers, RF Settings (AOM/EOM) & Detector Readings
+      drawCard(1954, 940, '3. LASERS, RF MODULATORS & DETECTOR TARGETS');
+      let cy3 = cardY + 72;
+      ctx.fillStyle = '#0f172a'; ctx.font = 'bold 17px system-ui, sans-serif';
+      ctx.fillText('LASER SOURCES:', 1974, cy3); cy3 += 28;
+      const lasers = state.components.filter(cp => isLaserType(cp.type));
+      ctx.font = '500 15.5px ui-monospace, monospace';
+      if (lasers.length === 0) {
+        ctx.fillStyle = '#64748b'; ctx.fillText('None placed.', 1974, cy3); cy3 += 28;
+      } else {
+        lasers.forEach(l => {
+          const idx = state.components.indexOf(l) + 1;
+          ctx.fillStyle = '#1e293b';
+          ctx.fillText(`#${idx} ${l.label}: ${formatCompParamsShort(l)}`.slice(0, 72), 1974, cy3);
+          cy3 += 26;
+        });
+      }
+      cy3 += 14;
+      ctx.fillStyle = '#0f172a'; ctx.font = 'bold 17px system-ui, sans-serif';
+      ctx.fillText('RF MODULATORS (AOM / EOM):', 1974, cy3); cy3 += 28;
+      const rfs = state.components.filter(cp => cp.type === 'aom' || cp.type === 'eom');
+      ctx.font = '500 15.5px ui-monospace, monospace';
+      if (rfs.length === 0) {
+        ctx.fillStyle = '#64748b'; ctx.fillText('None placed.', 1974, cy3); cy3 += 28;
+      } else {
+        rfs.slice(0, 12).forEach(r => {
+          const idx = state.components.indexOf(r) + 1;
+          ctx.fillStyle = '#1e293b';
+          ctx.fillText(`#${idx} ${r.label}: ${formatCompParamsShort(r)}`.slice(0, 72), 1974, cy3);
+          cy3 += 25;
+        });
+      }
+      cy3 += 14;
+      ctx.fillStyle = '#0f172a'; ctx.font = 'bold 17px system-ui, sans-serif';
+      ctx.fillText('SIMULATED PHOTODIODE / POWER METER TARGETS:', 1974, cy3); cy3 += 28;
+      const detEntries = Object.values(state.detectorReadings || {});
+      ctx.font = '500 15.5px ui-monospace, monospace';
+      if (detEntries.length === 0) {
+        ctx.fillStyle = '#64748b'; ctx.fillText('No detectors placed.', 1974, cy3);
+      } else {
+        detEntries.slice(0, 10).forEach(d => {
+          ctx.fillStyle = d.powerMW > 0.01 ? '#15803d' : '#64748b';
+          ctx.fillText(`${d.label}: ${d.powerMW.toFixed(2)} mW  |  w=${d.waistMM.toFixed(2)} mm  |  Δf=${d.freqShiftMHz >= 0 ? '+' : ''}${d.freqShiftMHz.toFixed(1)} MHz`.slice(0, 72), 1974, cy3);
+          cy3 += 25;
+        });
+      }
+
+      return c.toDataURL('image/png');
+    }
+
     document.getElementById('btn-do-export-pdf').addEventListener('click', () => {
       if (!window.jspdf || !window.jspdf.jsPDF) {
         setShareStatus('PDF library is still loading — please try again in a second.');
         return;
       }
-      setShareStatus('Rendering 3D Isometric, Top-Down Grid & Front Elevation views...');
+      setShareStatus('Drafting 2D Lab Blueprint, Elevations, 3D Views & M6 BOM...');
       setTimeout(() => {
         try {
           const { jsPDF } = window.jspdf;
           const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' }); // 297 x 210 mm
           const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+          const bomPages = Math.max(1, Math.ceil(state.components.length / 26));
+          const totalSheets = 3 + bomPages;
 
-          const imgIso = captureCameraSnapshot(new THREE.Vector3(750, 60, 750), 1920, -0.60, 0.88);
-          const imgTop = captureCameraSnapshot(new THREE.Vector3(750, 0, 750), 2150, 0, 0.08);
-          const imgFront = captureCameraSnapshot(new THREE.Vector3(750, 100, 750), 1750, 0, 1.38);
+          // Page 1: 2D Technical Engineering Draft (Print-Ready White CAD Blueprint)
+          const img2DDraft = render2DTechnicalDraftCanvas(totalSheets, stamp);
+          doc.addImage(img2DDraft, 'PNG', 0, 0, 297, 210);
 
+          // Page 2: 2D Side Elevations, Beam Height Profile & Lab Assembly Reference
+          doc.addPage('a4', 'landscape');
+          const img2DElev = render2DElevationSheetCanvas(totalSheets, stamp);
+          doc.addImage(img2DElev, 'PNG', 0, 0, 297, 210);
+
+          // Page 3: 3D Reference Renders (Isometric + Top-Down + Front)
+          const maxDim = Math.max(TABLE_WIDTH_MM, TABLE_DEPTH_MM);
+          const cxT = TABLE_WIDTH_MM / 2, czT = TABLE_DEPTH_MM / 2;
+          const imgIso = captureCameraSnapshot(new THREE.Vector3(cxT, 60, czT), maxDim * 1.28, -0.60, 0.88);
+          const imgTop = captureCameraSnapshot(new THREE.Vector3(cxT, 0, czT), maxDim * 1.42, 0, 0.08);
+          const imgFront = captureCameraSnapshot(new THREE.Vector3(cxT, 100, czT), maxDim * 1.18, 0, 1.38);
           const aspect = (canvas.width || 16) / Math.max(1, canvas.height || 9);
 
-          // Page 1: Title + Large 3D Isometric Render + Table Spec
+          doc.addPage('a4', 'landscape');
           doc.setFillColor(11, 15, 23);
           doc.rect(0, 0, 297, 210, 'F');
           doc.setTextColor(241, 245, 249);
-          doc.setFontSize(16);
-          doc.text('Gravion — Cold-Atom Gravimeter Optical Table Layout', 14, 15);
-          doc.setFontSize(9);
+          doc.setFontSize(14);
+          doc.text('3D Visual Reference Views — Isometric, Top-Down & Front Elevation', 14, 14);
+          doc.setFontSize(8.5);
           doc.setTextColor(148, 163, 184);
-          doc.text(`Table: 1500 x 1500 mm | 58 x 58 M6 Grid (25 mm pitch, 37.5 mm margin) | Components: ${state.components.length} | Exported: ${stamp}`, 14, 21);
+          doc.text(`Table: ${TABLE_WIDTH_MM} × ${TABLE_DEPTH_MM} mm (${GRID_COLS}×${GRID_ROWS} ${GRID_THREAD}, ${GRID_PITCH_MM} mm pitch) | Components: ${state.components.length} | Sheet 3 of ${totalSheets}`, 14, 20);
 
-          const isoH = 165;
-          const isoW = Math.min(269, isoH * aspect);
-          doc.addImage(imgIso, 'PNG', 14 + (269 - isoW) / 2, 27, isoW, isoH);
+          const isoW = 168, isoH = Math.min(165, isoW / aspect);
+          doc.addImage(imgIso, 'PNG', 14, 26 + (165 - isoH) / 2, isoW, isoH);
+          const sideW = 96, sideH = Math.min(78, sideW / aspect);
+          doc.addImage(imgTop, 'PNG', 188, 26, sideW, sideH);
+          doc.addImage(imgFront, 'PNG', 188, 112, sideW, sideH);
           doc.setFontSize(8);
-          doc.text('Page 1 — 3D Isometric View', 14, 202);
+          doc.text('3D Isometric Overview', 14, 198);
+          doc.text(`Top-Down (Cols A–${colIdxToLabel(GRID_COLS - 1)}, Rows 1–${GRID_ROWS})`, 188, 26 + sideH + 5);
+          doc.text('Front 3D Elevation', 188, 112 + sideH + 5);
 
-          // Page 2: Top-Down M6 Layout + Front Elevation
-          doc.addPage('a4', 'landscape');
-          doc.setFillColor(11, 15, 23);
-          doc.rect(0, 0, 297, 210, 'F');
-          doc.setTextColor(241, 245, 249);
-          doc.setFontSize(13);
-          doc.text('Orthographic Views — Top-Down M6 Hole Grid & Front Elevation', 14, 14);
-
-          const halfW = 131;
-          const halfH = Math.min(155, halfW / aspect);
-          doc.addImage(imgTop, 'PNG', 14, 24, halfW, halfH);
-          doc.addImage(imgFront, 'PNG', 152, 24, halfW, halfH);
-          doc.setFontSize(9);
-          doc.setTextColor(148, 163, 184);
-          doc.text('Top-Down Plan View (Cols A–BF, Rows 1–58)', 14, 24 + halfH + 7);
-          doc.text('Front Elevation View (Beam Height & Periscope)', 152, 24 + halfH + 7);
-
-          // Page 3+: M6 Hole Coordinate & Component Bill of Materials (BOM) Table
-          doc.addPage('a4', 'landscape');
-          let yPos = 16;
+          // Page 4+: Print-Friendly Lab Implementation BOM & M6 Hole Placement Table
+          let bomPageIdx = 0;
+          let yPos = 32;
           const drawBomHeader = () => {
-            doc.setFillColor(15, 23, 42);
+            bomPageIdx++;
+            doc.addPage('a4', 'landscape');
+            doc.setFillColor(255, 255, 255);
             doc.rect(0, 0, 297, 210, 'F');
-            doc.setTextColor(241, 245, 249);
-            doc.setFontSize(13);
-            doc.text('Component Bill of Materials (BOM) & M6 Hole Placement Table', 14, 14);
-            doc.setFillColor(30, 41, 59);
-            doc.rect(14, 19, 269, 7, 'F');
-            doc.setFontSize(8.5);
-            doc.setTextColor(125, 211, 252);
-            doc.text('#', 16, 24);
-            doc.text('Component Label', 25, 24);
-            doc.text('Type', 95, 24);
-            doc.text('M6 Hole', 132, 24);
-            doc.text('X / Z (mm)', 156, 24);
-            doc.text('Y (mm)', 192, 24);
-            doc.text('Yaw / Pitch', 212, 24);
-            doc.text('Key Parameters', 242, 24);
-            yPos = 31;
+            doc.setDrawColor(15, 23, 42);
+            doc.setLineWidth(0.5);
+            doc.rect(8, 8, 281, 194);
+            doc.setFillColor(15, 23, 42);
+            doc.rect(8, 8, 281, 11, 'F');
+            doc.setTextColor(255, 255, 255);
+            doc.setFontSize(11);
+            doc.text('LAB IMPLEMENTATION BOM & M6 HOLE PLACEMENT SCHEDULE', 12, 15);
+            doc.setFontSize(8);
+            doc.setTextColor(148, 163, 184);
+            doc.text(`Sheet ${3 + bomPageIdx} of ${totalSheets}  |  ${TABLE_WIDTH_MM}×${TABLE_DEPTH_MM} mm (${GRID_THREAD} @ ${GRID_PITCH_MM} mm)`, 285, 15, { align: 'right' });
+
+            doc.setFillColor(241, 245, 249);
+            doc.rect(11, 22, 275, 7, 'F');
+            doc.setDrawColor(203, 213, 225);
+            doc.line(11, 29, 286, 29);
+            doc.setFontSize(8);
+            doc.setTextColor(15, 23, 42);
+            doc.text('#', 13, 26.8);
+            doc.text('Component Label', 21, 26.8);
+            doc.text('Mount / Type', 79, 26.8);
+            doc.text('Optic Hole', 114, 26.8);
+            doc.text('Fork Bolt', 135, 26.8);
+            doc.text('X / Z (mm)', 156, 26.8);
+            doc.text('Y (mm)', 184, 26.8);
+            doc.text('Yaw / Pitch', 201, 26.8);
+            doc.text('Lab Optical Parameters', 228, 26.8);
+            yPos = 34;
           };
           drawBomHeader();
 
-          doc.setFontSize(8);
-          state.components.forEach((c, idx) => {
-            if (yPos > 198) {
-              doc.addPage('a4', 'landscape');
-              drawBomHeader();
-            }
-            const hx = mmToNearestHole(c.x);
-            const hz = mmToNearestHole(c.z);
-            const holeLbl = `${colIdxToLabel(hx)}, ${hzToTaRow(hz)}`;
-            let params = '';
-            if (c.type === 'aom') params = `${c.order === -1 ? '-' : '+'}${c.rfFreqMHz} MHz, η=${Math.round((c.efficiency ?? 0.75) * 100)}%`;
-            else if (c.type === 'eom') params = `${c.modFreqMHz} MHz, β=${c.modDepthRad}`;
-            else if (c.type === 'lens') params = `f=${c.focalLengthMM} mm`;
-            else if (c.type === 'hwp' || c.type === 'qwp') params = `φ=${c.fastAxisDeg}°`;
-            else if (c.type === 'beam_expander') params = `${c.magnification}x`;
-            else if (c.type === 'slit') params = `c=${c.slitCenterMM}mm, w=${c.slitWidthMM}mm`;
-            else if (c.type === 'glass_plate') params = `t=${c.thicknessMM} mm`;
-            else if (c.type === 'rb_cell') params = `${c.tempC}°C (${c.isotope})`;
-            else if (c.type === 'toptica_tapro' || c.type === 'toptica_dlpro') params = `${c.wavelengthNm} nm`;
+          doc.setFontSize(7.6);
+          if (state.components.length === 0) {
+            doc.setTextColor(100, 116, 139);
+            doc.text('No components placed on the optical bench.', 14, yPos + 4);
+          } else {
+            state.components.forEach((c, idx) => {
+              if (yPos > 195) drawBomHeader();
+              if (idx % 2 === 1) {
+                doc.setFillColor(248, 250, 252);
+                doc.rect(11, yPos - 4.2, 275, 6, 'F');
+              }
+              const hx = mmToNearestHole(c.x);
+              const hz = mmToNearestHoleZ(c.z);
+              const holeLbl = `${colIdxToLabel(hx)}, ${hzToTaRow(hz)}`;
+              const fork = resolveForkAnchor(c);
+              const forkLbl = fork ? `${colIdxToLabel(fork.hx)}, ${hzToTaRow(fork.hz)}` : 'Direct';
+              const params = formatCompParamsShort(c);
 
-            doc.setTextColor(226, 232, 240);
-            doc.text(String(idx + 1), 16, yPos);
-            doc.text(String(c.label).slice(0, 34), 25, yPos);
-            doc.setTextColor(148, 163, 184);
-            doc.text(String(c.type), 95, yPos);
-            doc.setTextColor(56, 189, 248);
-            doc.text(holeLbl, 132, yPos);
-            doc.setTextColor(203, 213, 225);
-            doc.text(`${c.x.toFixed(0)} / ${c.z.toFixed(0)}`, 156, yPos);
-            doc.text(`${c.y}`, 192, yPos);
-            doc.text(`${c.yaw.toFixed(1)}° / ${c.pitch.toFixed(1)}°`, 212, yPos);
-            doc.text(params.slice(0, 24), 242, yPos);
-            yPos += 6;
-          });
+              doc.setTextColor(15, 23, 42);
+              doc.text(String(idx + 1), 13, yPos);
+              doc.text(String(c.label).slice(0, 30), 21, yPos);
+              doc.setTextColor(71, 85, 105);
+              doc.text(getShortMountName(c).slice(0, 18), 79, yPos);
+              doc.setTextColor(3, 105, 161);
+              doc.text(holeLbl, 114, yPos);
+              doc.setTextColor(8, 145, 178);
+              doc.text(forkLbl, 135, yPos);
+              doc.setTextColor(51, 65, 85);
+              doc.text(`${c.x.toFixed(0)} / ${c.z.toFixed(0)}`, 156, yPos);
+              doc.text(`${Math.round(c.y || 50)}`, 184, yPos);
+              doc.text(`${(c.yaw || 0).toFixed(1)}° / ${(c.pitch || 0).toFixed(1)}°`, 201, yPos);
+              doc.text(params.slice(0, 34), 228, yPos);
+              yPos += 6;
+            });
+          }
 
-          const fn = `Gravion_3D_Layout_${new Date().toISOString().slice(0, 10)}.pdf`;
+          const fn = `Gravion_Lab_Blueprint_${new Date().toISOString().slice(0, 10)}.pdf`;
           doc.save(fn);
-          setShareStatus(`Downloaded ${fn} (${doc.getNumberOfPages()} pages)`);
+          setShareStatus(`Downloaded ${fn} (${doc.getNumberOfPages()} pages — includes 2D Technical Draft, Elevations, 3D Views & Lab BOM)`);
           showToast(`Exported ${fn}`);
         } catch (err) {
           setShareStatus('PDF export failed: ' + err.message);
@@ -5916,7 +7008,7 @@
         let fiberDockCount = 0;
         state.components.forEach((c, idx) => {
           const hx = mmToNearestHole(c.x);
-          const hz = mmToNearestHole(c.z);
+          const hz = mmToNearestHoleZ(c.z);
           const holeLbl = `${colIdxToLabel(hx)}-${hzToTaRow(hz)}`;
           counts.set(c.type, (counts.get(c.type) || 0) + 1);
 
